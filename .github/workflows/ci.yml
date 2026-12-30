@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      deploy_queue_worker:
+        description: Validate main and deploy the Queue Worker
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ADR 0021: procura a execução de pull request que já testou este mesmo conteúdo.
+  # Sem achar, ou se a consulta falhar, a saída fica vazia e tudo roda.
+  reuse:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - id: find
+        name: '♻️ Procurar o resultado do pull request'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          [[ '${{ vars.LAB_MODE }}' == slow ]] && sleep 600
+          [[ '${{ vars.LAB_MODE }}' == down ]] && export GH_TOKEN=invalid
+
+          api() { gh api "repos/$GITHUB_REPOSITORY/actions/$1" --jq "$2"; }
+          report() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          if ! ids="$(api "artifacts?name=ci-passed-$TREE" '.artifacts[] | select(.expired | not) | .workflow_run.id')"; then
+            report 'A consulta ao GitHub falhou: todos os checks vão rodar.'
+            exit 0
+          fi
+
+          for id in $ids; do
+            run="$(api "runs/$id" 'select(
+              .path == ".github/workflows/ci.yml" and
+              .event == "pull_request" and
+              .conclusion == "success" and
+              .head_repository.id == .repository.id
+            ) | .html_url')" || continue
+            if [[ -n "$run" ]]; then
+              report "Este conteúdo já passou no CI do pull request: $run"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          report 'Nenhum pull request passou no CI com este conteúdo: todos os checks vão rodar.'
+
+  static:
+    needs: reuse
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.reuse.outputs.run == '' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      }}
+    runs-on: ubuntu-latest
+    outputs:
+      tree: ${{ steps.tree.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tree
+        name: '🌳 Identificar o conteúdo testado'
+        run: echo "sha=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: '🧪 Format and oxlint'
+        run: test ! -f FAIL && test "${{ vars.LAB_FAIL }}" != 1
+
+  typecheck:
+    needs: reuse
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.reuse.outputs.run == '' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: '📘 TypeScript'
+        run: test ! -f FAIL && test "${{ vars.LAB_FAIL }}" != 1
+
+  test:
+    needs: reuse
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.reuse.outputs.run == '' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+      }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cms
+            filter: --filter=cms
+          - name: trpc
+            filter: --filter=trpc
+          - name: store
+            filter: --filter=store
+          - name: packages
+            filter: --filter=!cms --filter=!trpc --filter=!store
+    name: test (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: '🧪 Test ${{ matrix.name }}'
+        run: sleep 20 && test ! -f FAIL && test "${{ vars.LAB_FAIL }}" != 1
+
+  # Quem depende de um job pulado também é pulado. Por isso, daqui em diante cada
+  # condição usa !cancelled() e confere os resultados pelo nome.
+  validate:
+    needs: [reuse, static, typecheck, test]
+    if: >-
+      ${{
+        !cancelled() &&
+        (
+          needs.reuse.outputs.run != '' ||
+          (
+            needs.static.result == 'success' &&
+            needs.typecheck.result == 'success' &&
+            needs.test.result == 'success'
+          )
+        )
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Every check passed.' | tee ci-passed.txt
+
+      - name: '🌳 Guardar o resultado para a main'
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-passed-${{ needs.static.outputs.tree }}
+          path: ci-passed.txt
+          retention-days: 7
+          overwrite: true
+
+  detect-queue-changes:
+    needs: validate
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.validate.result == 'success' &&
+        (
+          github.event_name == 'push' ||
+          (github.event_name == 'workflow_dispatch' && inputs.deploy_queue_worker)
+        )
+      }}
+    runs-on: ubuntu-latest
+    outputs:
+      queue_changed: ${{ steps.changes.outputs.queue_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: changes
+        name: Detect Queue Worker changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          FORCE_DEPLOY: ${{ inputs.deploy_queue_worker }}
+        run: |
+          if [[ "$FORCE_DEPLOY" == "true" ]]; then
+            echo "queue_changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$BEFORE_SHA" "$HEAD_SHA" -- packages/queue/worker packages/queue/src .github/workflows/deploy-queue-worker.yml; then
+            echo "queue_changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "queue_changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-queue-worker:
+    needs: [validate, detect-queue-changes]
+    if: >-
+      ${{
+        always() &&
+        needs.validate.result == 'success' &&
+        needs.detect-queue-changes.outputs.queue_changed == 'true'
+      }}
+    uses: ./.github/workflows/deploy-queue-worker.yml
+    secrets: inherit
